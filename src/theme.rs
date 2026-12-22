@@ -26,6 +26,14 @@ impl ThemeKind {
         }
     }
 
+    pub fn key(self) -> &'static str {
+        match self {
+            ThemeKind::Mocha => "mocha",
+            ThemeKind::TokyoNight => "tokyo",
+            ThemeKind::Nord => "nord",
+        }
+    }
+
     pub fn parse(s: &str) -> Self {
         match s.to_ascii_lowercase().as_str() {
             "tokyo" | "tokyonight" | "tokyo-night" => ThemeKind::TokyoNight,
@@ -45,7 +53,7 @@ impl ThemeKind {
                 text: Color::Rgb(205, 214, 244),
                 subtext: Color::Rgb(166, 173, 200),
                 muted: Color::Rgb(108, 112, 134),
-                accent: Color::Rgb(137, 180, 250),     // Sapphire/Blue
+                accent: Color::Rgb(137, 180, 250), // Sapphire/Blue
                 accent_alt: Color::Rgb(180, 190, 254), // Lavender
                 teal: Color::Rgb(148, 226, 213),
                 green: Color::Rgb(166, 227, 161),

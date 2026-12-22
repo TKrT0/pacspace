@@ -1,4 +1,5 @@
 mod app;
+mod config;
 mod system;
 mod theme;
 mod ui;
@@ -23,8 +24,9 @@ use ratatui::backend::CrosstermBackend;
 
 use crate::app::{App, ConfirmAction, ConfirmModal, Tab, ToastKind};
 use crate::system::{
-    PACMAN_HOOK_PATH, clean_paru_safe, human_size, paru_clone_dir, scan_system,
-    toggle_paru_clean_after, toggle_paru_user_timer, user_cache_dir,
+    DevCacheKind, JOURNAL_LIMIT_CONF, PACMAN_HOOK_PATH, clean_dev_cache_non_interactive,
+    clean_paru_safe, human_size, paru_clone_dir, scan_system, toggle_paru_clean_after,
+    toggle_paru_user_timer, user_cache_dir,
 };
 use crate::theme::ThemeKind;
 
@@ -32,7 +34,7 @@ use crate::theme::ThemeKind;
 #[command(
     name = "pacspace",
     version,
-    about = "TUI moderna en Rust para gestionar caché y espacio de pacman, paru (AUR), huérfanos, journal y ~/.cache"
+    about = "TUI moderna en Rust para gestionar caché y espacio de pacman, paru (AUR), huérfanos, journal, dev/flatpak y ~/.cache"
 )]
 struct Cli {
     /// Mostrar resumen de espacio y automatización en consola sin abrir la TUI
@@ -47,9 +49,9 @@ struct Cli {
     #[arg(long)]
     dry_run: bool,
 
-    /// Tema inicial de color: mocha, tokyo, nord
-    #[arg(long, default_value = "mocha")]
-    theme: String,
+    /// Sobrescribir tema inicial de color: mocha, tokyo, nord
+    #[arg(long)]
+    theme: Option<String>,
 }
 
 fn print_status() {
@@ -57,13 +59,23 @@ fn print_status() {
     let tty = io::stdout().is_terminal();
     let (cyan, green, yellow, peach, dim, bold, reset) = if tty {
         (
-            "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[38;5;216m", "\x1b[2m", "\x1b[1m", "\x1b[0m",
+            "\x1b[36m",
+            "\x1b[32m",
+            "\x1b[33m",
+            "\x1b[38;5;216m",
+            "\x1b[2m",
+            "\x1b[1m",
+            "\x1b[0m",
         )
     } else {
         ("", "", "", "", "", "", "")
     };
 
-    println!("{bold}{cyan}◆ pacspace v{}{reset} {dim}({} ms){reset}", env!("CARGO_PKG_VERSION"), r.scan_ms);
+    println!(
+        "{bold}{cyan}◆ pacspace v{}{reset} {dim}({} ms){reset}",
+        env!("CARGO_PKG_VERSION"),
+        r.scan_ms
+    );
     for m in &r.mounts {
         println!(
             "  Disco {:<9}: {bold}{}{reset} / {} ({:.1}%) — Libre: {green}{}{reset}",
@@ -90,6 +102,11 @@ fn print_status() {
         human_size(r.paru_cleanable_total())
     );
     println!(
+        "  Cachés Dev   : {:>9} ({} ecosistemas)",
+        human_size(r.dev_caches_total()),
+        r.dev_caches.len()
+    );
+    println!(
         "  Huérfanos    : {:>9} ({} pkgs)",
         human_size(r.orphans_total_size()),
         r.orphans.len()
@@ -97,7 +114,10 @@ fn print_status() {
     println!("  Journal      : {:>9}", human_size(r.journal_size));
     println!("  ~/.cache     : {:>9}", human_size(r.user_cache_total));
     println!();
-    println!("  {bold}Automatización ({}/4):{reset}", r.auto.active_count());
+    println!(
+        "  {bold}Automatización ({}/5):{reset}",
+        r.auto.active_count()
+    );
     let flag = |on: bool| -> String {
         if on {
             format!("{green}● ON{reset}")
@@ -113,6 +133,15 @@ fn print_status() {
         flag(r.auto.pacman_hook),
         if r.auto.pacman_hook {
             format!(" ({})", r.auto.pacman_hook_file)
+        } else {
+            String::new()
+        }
+    );
+    println!(
+        "    journal limit   : {}{}",
+        flag(r.auto.journal_limit),
+        if r.auto.journal_limit {
+            format!(" ({})", r.auto.journal_max_use)
         } else {
             String::new()
         }
@@ -190,7 +219,8 @@ fn move_active_list(app: &mut App, delta: isize) {
             app.paru_state.select(s);
         }
         Tab::Sistema => {
-            let s = move_index(app.sistema_state.selected(), 4, delta);
+            let len = app.sistema_action_count();
+            let s = move_index(app.sistema_state.selected(), len, delta);
             app.sistema_state.select(s);
         }
         Tab::UserCache => {
@@ -199,10 +229,75 @@ fn move_active_list(app: &mut App, delta: isize) {
             app.cache_state.select(s);
         }
         Tab::Auto => {
-            let s = move_index(app.auto_state.selected(), 4, delta);
+            let s = move_index(app.auto_state.selected(), 6, delta);
             app.auto_state.select(s);
         }
     }
+}
+
+fn handle_row_click(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    col: u16,
+    row: u16,
+) -> Result<()> {
+    let hb = app.list_hitbox;
+    if hb.item_height == 0
+        || col < hb.inner.x
+        || col >= hb.inner.x + hb.inner.width
+        || row < hb.inner.y + hb.header_rows
+        || row >= hb.inner.y + hb.inner.height
+    {
+        return Ok(());
+    }
+    let rel_row = (row - (hb.inner.y + hb.header_rows)) / hb.item_height;
+
+    match app.tab {
+        Tab::Resumen => {
+            let idx = app.resumen_state.offset() + rel_row as usize;
+            if idx < 5 {
+                let was_selected = app.resumen_state.selected() == Some(idx);
+                app.resumen_state.select(Some(idx));
+                if was_selected {
+                    handle_enter(terminal, app)?;
+                }
+            }
+        }
+        Tab::Pacman => {
+            let idx = app.pacman_state.offset() + rel_row as usize;
+            if idx < 4 {
+                app.pacman_state.select(Some(idx));
+            }
+        }
+        Tab::Paru => {
+            let len = app.visible_paru_repos().len();
+            let idx = app.paru_state.offset() + rel_row as usize;
+            if idx < len {
+                app.paru_state.select(Some(idx));
+            }
+        }
+        Tab::Sistema => {
+            let len = app.sistema_action_count();
+            let idx = app.sistema_state.offset() + rel_row as usize;
+            if idx < len {
+                app.sistema_state.select(Some(idx));
+            }
+        }
+        Tab::UserCache => {
+            let len = app.visible_cache_dirs().len();
+            let idx = app.cache_state.offset() + rel_row as usize;
+            if idx < len {
+                app.cache_state.select(Some(idx));
+            }
+        }
+        Tab::Auto => {
+            let idx = app.auto_state.offset() + rel_row as usize;
+            if idx < 6 {
+                app.auto_state.select(Some(idx));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn execute_confirm(
@@ -212,18 +307,28 @@ fn execute_confirm(
 ) -> Result<()> {
     match action {
         ConfirmAction::QuickSafeClean => {
+            let keep = app.config.paccache_keep;
             let (freed_paru, _) = clean_paru_safe(true, false);
-            if app.report.pacman_k2_count > 0 || app.report.pacman_u_count > 0 {
+            let pac_needed = if keep <= 1 {
+                app.report.pacman_k1_count > 0 || app.report.pacman_u_count > 0
+            } else {
+                app.report.pacman_k2_count > 0 || app.report.pacman_u_count > 0
+            };
+            if pac_needed {
+                let cmd = format!("sudo paccache -rk{keep} && sudo paccache -ruk0");
                 let _ = run_interactive_cmd(
                     terminal,
-                    "Limpieza segura de caché de Pacman",
+                    &format!("Limpieza segura de caché de Pacman (k={keep})"),
                     "bash",
-                    &["-c", "sudo paccache -rk2 && sudo paccache -ruk0"],
+                    &["-c", &cmd],
                 )?;
             }
             app.notify(
                 ToastKind::Success,
-                format!("Limpieza completada (Paru liberó {}).", human_size(freed_paru)),
+                format!(
+                    "Limpieza completada (Paru liberó {}).",
+                    human_size(freed_paru)
+                ),
             );
             app.start_async_scan();
         }
@@ -235,41 +340,55 @@ fn execute_confirm(
             } else if rc == 130 {
                 app.notify(ToastKind::Warning, "Operación interrumpida por el usuario.");
             } else {
-                app.notify(ToastKind::Error, format!("Comando finalizó con código {rc}."));
+                app.notify(
+                    ToastKind::Error,
+                    format!("Comando finalizó con código {rc}."),
+                );
             }
             app.start_async_scan();
         }
         ConfirmAction::ParuSafeClean => {
-            let (freed, _) = clean_paru_safe(true, false);
-            app.notify(
-                ToastKind::Success,
-                format!("Paru limpiado: {} liberados.", human_size(freed)),
-            );
-            app.start_async_scan();
+            app.spawn_async_op("Limpiando caché de Paru", || {
+                let (freed, _) = clean_paru_safe(true, false);
+                (
+                    ToastKind::Success,
+                    format!("Paru limpiado: {} liberados.", human_size(freed)),
+                )
+            });
         }
         ConfirmAction::ParuDeleteNamed(names) => {
-            let mut freed = 0u64;
-            let count = names.len();
-            for name in &names {
-                if let Some(repo) = app.report.paru_repos.iter().find(|r| &r.name == name) {
-                    freed += repo.size;
-                    let _ = fs::remove_dir_all(&repo.path);
-                }
-            }
+            let targets: Vec<(std::path::PathBuf, u64)> = app
+                .report
+                .paru_repos
+                .iter()
+                .filter(|r| names.contains(&r.name))
+                .map(|r| (r.path.clone(), r.size))
+                .collect();
             app.paru_marked.clear();
-            app.notify(
-                ToastKind::Success,
-                format!("Eliminadas {count} carpeta(s) de Paru ({}).", human_size(freed)),
-            );
-            app.start_async_scan();
+            app.spawn_async_op("Eliminando repos de Paru", move || {
+                let mut freed = 0u64;
+                let count = targets.len();
+                for (path, sz) in targets {
+                    freed += sz;
+                    let _ = fs::remove_dir_all(&path);
+                }
+                (
+                    ToastKind::Success,
+                    format!(
+                        "Eliminadas {count} carpeta(s) de Paru ({}).",
+                        human_size(freed)
+                    ),
+                )
+            });
         }
         ConfirmAction::ParuWipeAll => {
-            let clone_dir = paru_clone_dir();
-            let _ = fs::remove_dir_all(&clone_dir);
-            let _ = fs::create_dir_all(&clone_dir);
             app.paru_marked.clear();
-            app.notify(ToastKind::Success, "Caché completa de Paru vaciada.");
-            app.start_async_scan();
+            app.spawn_async_op("Vaciando caché de Paru", || {
+                let clone_dir = paru_clone_dir();
+                let _ = fs::remove_dir_all(&clone_dir);
+                let _ = fs::create_dir_all(&clone_dir);
+                (ToastKind::Success, "Caché completa de Paru vaciada.".into())
+            });
         }
         ConfirmAction::RemoveOrphans => {
             let mut args: Vec<String> = vec!["pacman".into(), "-Rns".into()];
@@ -284,27 +403,54 @@ fn execute_confirm(
             app.notify(ToastKind::Success, "Journal limpiado.");
             app.start_async_scan();
         }
+        ConfirmAction::CleanDevCache(dev) => {
+            if dev.kind == DevCacheKind::Flatpak {
+                let _ = run_interactive_cmd(
+                    terminal,
+                    "Limpiar runtimes Flatpak sin uso",
+                    "flatpak",
+                    &["uninstall", "--unused"],
+                )?;
+                app.notify(ToastKind::Success, "Limpieza de Flatpak finalizada.");
+                app.start_async_scan();
+            } else {
+                let label = format!("Limpiando {}", dev.label);
+                app.spawn_async_op(label, move || {
+                    let (_, msg) = clean_dev_cache_non_interactive(&dev);
+                    (ToastKind::Success, msg)
+                });
+            }
+        }
         ConfirmAction::DeleteUserCacheNamed(names) => {
-            let mut freed = 0u64;
-            let count = names.len();
-            for name in &names {
-                if let Some(entry) = app.report.user_cache_dirs.iter().find(|d| &d.name == name) {
-                    freed += entry.size;
-                    if let Ok(meta) = fs::symlink_metadata(&entry.path) {
+            let targets: Vec<(std::path::PathBuf, u64)> = app
+                .report
+                .user_cache_dirs
+                .iter()
+                .filter(|d| names.contains(&d.name))
+                .map(|d| (d.path.clone(), d.size))
+                .collect();
+            app.cache_marked.clear();
+            app.spawn_async_op("Eliminando cachés de usuario", move || {
+                let mut freed = 0u64;
+                let count = targets.len();
+                for (path, sz) in targets {
+                    freed += sz;
+                    if let Ok(meta) = fs::symlink_metadata(&path) {
                         if meta.is_dir() && !meta.file_type().is_symlink() {
-                            let _ = fs::remove_dir_all(&entry.path);
+                            let _ = fs::remove_dir_all(&path);
                         } else {
-                            let _ = fs::remove_file(&entry.path);
+                            let _ = fs::remove_file(&path);
                         }
                     }
                 }
-            }
-            app.cache_marked.clear();
-            app.notify(
-                ToastKind::Success,
-                format!("Eliminados {count} elemento(s) de ~/.cache ({}).", human_size(freed)),
-            );
-            app.start_async_scan();
+                (
+                    ToastKind::Success,
+                    format!(
+                        "Eliminados {count} elemento(s) de ~/.cache ({}).",
+                        human_size(freed)
+                    ),
+                )
+            });
         }
     }
     Ok(())
@@ -314,6 +460,14 @@ fn handle_enter(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
 ) -> Result<()> {
+    if app.is_busy() {
+        app.notify(
+            ToastKind::Info,
+            "Espera a que termine la limpieza en curso...",
+        );
+        return Ok(());
+    }
+
     match app.tab {
         Tab::Resumen => {
             let target = match app.resumen_state.selected().unwrap_or(0) {
@@ -436,6 +590,14 @@ fn handle_enter(
                 }
             }
             1 => {
+                let _ = run_interactive_cmd(
+                    terminal,
+                    "Errores del arranque actual (journalctl -p err -b)",
+                    "journalctl",
+                    &["-p", "err", "-b", "--no-pager"],
+                )?;
+            }
+            2 => {
                 app.confirm = Some(ConfirmModal {
                     title: "Limpiar Journal (100 MiB)".into(),
                     lines: vec!["Ejecutará: sudo journalctl --vacuum-size=100M".into()],
@@ -446,7 +608,7 @@ fn handle_enter(
                     },
                 });
             }
-            2 => {
+            3 => {
                 app.confirm = Some(ConfirmModal {
                     title: "Limpiar Journal (50 MiB)".into(),
                     lines: vec!["Ejecutará: sudo journalctl --vacuum-size=50M".into()],
@@ -457,7 +619,7 @@ fn handle_enter(
                     },
                 });
             }
-            3 => {
+            4 => {
                 app.confirm = Some(ConfirmModal {
                     title: "Limpiar Journal (7 días)".into(),
                     lines: vec!["Ejecutará: sudo journalctl --vacuum-time=7d".into()],
@@ -468,11 +630,27 @@ fn handle_enter(
                     },
                 });
             }
-            _ => {}
+            idx => {
+                let dev_idx = idx - 5;
+                if let Some(dev) = app.report.dev_caches.get(dev_idx).cloned() {
+                    app.confirm = Some(ConfirmModal {
+                        title: format!("Limpiar {}", dev.label),
+                        lines: vec![
+                            format!("Acción: {}", dev.detail),
+                            format!("Tamaño actual detectado: {}", human_size(dev.size)),
+                            "(Solo se limpia caché descargada/compilada; tus proyectos no se tocan.)"
+                                .into(),
+                        ],
+                        danger: false,
+                        action: ConfirmAction::CleanDevCache(dev),
+                    });
+                }
+            }
         },
         Tab::UserCache => {}
         Tab::Auto => {
             let a = app.report.auto.clone();
+            let keep = app.config.paccache_keep;
             match app.auto_state.selected().unwrap_or(0) {
                 0 => {
                     let msg = toggle_paru_clean_after(!a.paru_clean_after);
@@ -493,12 +671,14 @@ fn handle_enter(
                             &["systemctl", "disable", "--now", "paccache.timer"],
                         )?;
                     } else {
-                        let script = "sudo sed -i 's/^PACCACHE_ARGS=.*/PACCACHE_ARGS=\"-k 2\"/' /etc/conf.d/pacman-contrib && sudo systemctl enable --now paccache.timer";
+                        let script = format!(
+                            "sudo sed -i 's/^PACCACHE_ARGS=.*/PACCACHE_ARGS=\"-k {keep}\"/' /etc/conf.d/pacman-contrib && sudo systemctl enable --now paccache.timer"
+                        );
                         let _ = run_interactive_cmd(
                             terminal,
-                            "Activar paccache.timer (-k 2)",
+                            &format!("Activar paccache.timer (-k {keep})"),
                             "bash",
-                            &["-c", script],
+                            &["-c", &script],
                         )?;
                     }
                     app.start_async_scan();
@@ -526,19 +706,57 @@ Operation = Remove\n\
 Type = Package\n\
 Target = *\n\n\
 [Action]\n\
-Description = Limpiando caché antigua de pacman (manteniendo últimas 2 versiones)...\n\
+Description = Limpiando caché antigua de pacman (manteniendo últimas {keep} versiones)...\n\
 When = PostTransaction\n\
-Exec = /bin/sh -c '/usr/bin/paccache -rk2; /usr/bin/paccache -ruk0'\n\
+Exec = /bin/sh -c '/usr/bin/paccache -rk{keep}; /usr/bin/paccache -ruk0'\n\
 EOF"
                         );
                         let _ = run_interactive_cmd(
                             terminal,
-                            "Instalar hook de limpieza de pacman",
+                            &format!("Instalar hook de limpieza de pacman (-k {keep})"),
                             "sudo",
                             &["bash", "-c", &script],
                         )?;
                     }
                     app.start_async_scan();
+                }
+                4 => {
+                    if a.journal_limit {
+                        let _ = run_interactive_cmd(
+                            terminal,
+                            "Quitar límite permanente de Journal",
+                            "sudo",
+                            &[
+                                "bash",
+                                "-c",
+                                &format!(
+                                    "rm -f {JOURNAL_LIMIT_CONF} && systemctl restart systemd-journald"
+                                ),
+                            ],
+                        )?;
+                    } else {
+                        let script = format!(
+                            "mkdir -p /etc/systemd/journald.conf.d && printf '[Journal]\\nSystemMaxUse=100M\\n' > {JOURNAL_LIMIT_CONF} && systemctl restart systemd-journald"
+                        );
+                        let _ = run_interactive_cmd(
+                            terminal,
+                            "Activar límite permanente de Journal (100M)",
+                            "sudo",
+                            &["bash", "-c", &script],
+                        )?;
+                    }
+                    app.start_async_scan();
+                }
+                5 => {
+                    app.config.paccache_keep = if app.config.paccache_keep == 2 { 1 } else { 2 };
+                    app.save_config_silent();
+                    app.notify(
+                        ToastKind::Success,
+                        format!(
+                            "Preferencia guardada: paccache_keep = {} en ~/.config/pacspace/config.toml",
+                            app.config.paccache_keep
+                        ),
+                    );
                 }
                 _ => {}
             }
@@ -547,7 +765,7 @@ EOF"
     Ok(())
 }
 
-fn run_tui(theme: ThemeKind) -> Result<()> {
+fn run_tui(theme_override: Option<ThemeKind>) -> Result<()> {
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
@@ -561,7 +779,7 @@ fn run_tui(theme: ThemeKind) -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.hide_cursor()?;
 
-    let res = run_event_loop(&mut terminal, theme);
+    let res = run_event_loop(&mut terminal, theme_override);
 
     restore_terminal();
     terminal.show_cursor()?;
@@ -570,12 +788,12 @@ fn run_tui(theme: ThemeKind) -> Result<()> {
 
 fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    theme: ThemeKind,
+    theme_override: Option<ThemeKind>,
 ) -> Result<()> {
-    let mut app = App::new(theme);
+    let mut app = App::new(theme_override);
 
     loop {
-        app.poll_scan();
+        app.poll_background();
         terminal.draw(|f| ui::draw(f, &mut app))?;
 
         if !event::poll(Duration::from_millis(80))? {
@@ -590,14 +808,19 @@ fn run_event_loop(
                 }
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
+                        let mut hit_tab = false;
                         for (idx, rect) in app.tab_rects.iter().enumerate() {
                             if mouse.column >= rect.x
                                 && mouse.column < rect.x + rect.width
                                 && mouse.row == rect.y
                             {
                                 app.set_tab(Tab::ALL[idx]);
+                                hit_tab = true;
                                 break;
                             }
+                        }
+                        if !hit_tab {
+                            handle_row_click(terminal, &mut app, mouse.column, mouse.row)?;
                         }
                     }
                     MouseEventKind::ScrollDown => move_active_list(&mut app, 1),
@@ -613,7 +836,6 @@ fn run_event_loop(
                     break;
                 }
 
-                // Modal de confirmación
                 if let Some(modal) = app.confirm.clone() {
                     match key.code {
                         KeyCode::Char('s')
@@ -636,7 +858,6 @@ fn run_event_loop(
                     continue;
                 }
 
-                // Modal de ayuda
                 if app.show_help {
                     if matches!(
                         key.code,
@@ -647,7 +868,6 @@ fn run_event_loop(
                     continue;
                 }
 
-                // Modo filtro en vivo
                 if app.filter_active {
                     match key.code {
                         KeyCode::Enter => {
@@ -685,7 +905,11 @@ fn run_event_loop(
                     KeyCode::Char('6') => app.set_tab(Tab::Auto),
                     KeyCode::Char('t') | KeyCode::Char('T') => {
                         app.theme = app.theme.next();
-                        app.notify(ToastKind::Info, format!("Tema cambiado a {}", app.theme.name()));
+                        app.save_config_silent();
+                        app.notify(
+                            ToastKind::Info,
+                            format!("Tema guardado: {}", app.theme.name()),
+                        );
                     }
                     KeyCode::Char('r') | KeyCode::Char('R') => {
                         app.toast = None;
@@ -714,16 +938,22 @@ fn run_event_loop(
                         );
                     }
                     KeyCode::Char('c') | KeyCode::Char('C') if app.tab == Tab::Resumen => {
+                        let keep = app.config.paccache_keep;
+                        let pac_save = if keep <= 1 {
+                            app.report.pacman_k1_save + app.report.pacman_u_save
+                        } else {
+                            app.report.pacman_k2_save + app.report.pacman_u_save
+                        };
                         app.confirm = Some(ConfirmModal {
-                            title: "Limpieza rápida segura".into(),
+                            title: format!("Limpieza rápida segura (k={keep})"),
                             lines: vec![
                                 format!(
                                     "1. Paru: borrar sin instalar + artefactos (~{})",
                                     human_size(app.report.paru_cleanable_total())
                                 ),
                                 format!(
-                                    "2. Pacman: conservar 2 versiones y borrar sin instalar (~{})",
-                                    human_size(app.report.pacman_k2_save + app.report.pacman_u_save)
+                                    "2. Pacman: conservar {keep} versión(es) y borrar sin instalar (~{})",
+                                    human_size(pac_save)
                                 ),
                                 "".into(),
                                 "paccache pedirá contraseña de sudo si es necesario.".into(),
@@ -779,8 +1009,10 @@ fn run_event_loop(
                         };
                         if !targets.is_empty() {
                             let total: u64 = targets.iter().map(|(_, s)| *s).sum();
-                            let names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
-                            let preview = names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                            let names: Vec<String> =
+                                targets.iter().map(|(n, _)| n.clone()).collect();
+                            let preview =
+                                names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
                             let suffix = if names.len() > 5 { "..." } else { "" };
                             app.confirm = Some(ConfirmModal {
                                 title: "Eliminar repositorios de Paru".into(),
@@ -848,8 +1080,10 @@ fn run_event_loop(
                         };
                         if !targets.is_empty() {
                             let total: u64 = targets.iter().map(|(_, s)| *s).sum();
-                            let names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
-                            let preview = names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                            let names: Vec<String> =
+                                targets.iter().map(|(n, _)| n.clone()).collect();
+                            let preview =
+                                names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
                             let suffix = if names.len() > 5 { "..." } else { "" };
                             app.confirm = Some(ConfirmModal {
                                 title: "Eliminar elementos de ~/.cache".into(),
@@ -917,5 +1151,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    run_tui(ThemeKind::parse(&cli.theme))
+    let theme_override = cli.theme.as_deref().map(ThemeKind::parse);
+    run_tui(theme_override)
 }

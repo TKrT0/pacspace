@@ -8,15 +8,14 @@ use ratatui::widgets::{
     Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table, Wrap,
 };
 
-use crate::app::{App, ConfirmModal, Tab, ToastKind};
-use crate::system::human_size;
+use crate::app::{App, ConfirmModal, ListHitbox, Tab, ToastKind};
+use crate::system::{cache_safety_hint, human_size};
 use crate::theme::Palette;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let p = app.theme.palette();
     let area = frame.area();
 
-    // Fondo base uniforme
     frame.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
 
     let root = Layout::default()
@@ -59,13 +58,12 @@ fn draw_top_bar(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Length(22), // Brand
+            Constraint::Length(21), // Brand
             Constraint::Min(30),    // Tabs
-            Constraint::Length(22), // Theme / Status badge
+            Constraint::Length(24), // Theme / Status badge
         ])
         .split(inner);
 
-    // Brand badge
     let brand_y = cols[0].y + cols[0].height / 2;
     let brand_rect = Rect::new(cols[0].x, brand_y, cols[0].width, 1);
     let brand = Paragraph::new(Line::from(vec![
@@ -83,7 +81,6 @@ fn draw_top_bar(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
     ]));
     frame.render_widget(brand, brand_rect);
 
-    // Interactive pill tabs (guardando Rects para clicks de ratón)
     let tab_y = cols[1].y + cols[1].height / 2;
     let mut x = cols[1].x + 1;
     app.tab_rects.clear();
@@ -91,8 +88,7 @@ fn draw_top_bar(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
     for tab in Tab::ALL {
         let text = format!(" {} ", tab.label());
         let w = text.chars().count() as u16;
-        let rect = Rect::new(x, tab_y, w, 1);
-        app.tab_rects.push(rect);
+        app.tab_rects.push(Rect::new(x, tab_y, w, 1));
         x = x.saturating_add(w + 1);
 
         if app.tab == tab {
@@ -114,17 +110,17 @@ fn draw_top_bar(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
     let tabs_rect = Rect::new(cols[1].x + 1, tab_y, cols[1].width.saturating_sub(1), 1);
     frame.render_widget(Paragraph::new(Line::from(spans)), tabs_rect);
 
-    // Right status pill (spinner o tema)
     let right_rect = Rect::new(cols[2].x, tab_y, cols[2].width, 1);
-    let right_line = if app.scanning {
-        Line::from(vec![
-            Span::styled(
-                format!("{} Escaneando... ", app.spinner()),
-                Style::default()
-                    .fg(p.yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ])
+    let right_line = if let Some(busy) = &app.busy_label {
+        Line::from(Span::styled(
+            format!("{} {} ", app.spinner(), truncate_str(busy, 18)),
+            Style::default().fg(p.peach).add_modifier(Modifier::BOLD),
+        ))
+    } else if app.scanning {
+        Line::from(Span::styled(
+            format!("{} Escaneando... ", app.spinner()),
+            Style::default().fg(p.yellow).add_modifier(Modifier::BOLD),
+        ))
     } else {
         Line::from(vec![
             Span::styled("Tema:", Style::default().fg(p.muted)),
@@ -151,23 +147,18 @@ fn draw_top_bar(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
 fn draw_resumen(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(9), // Top visual cards (Disk breakdown + KPI/Auto)
-            Constraint::Min(10),   // Bottom split (Categories + BarChart)
-        ])
+        .constraints([Constraint::Length(9), Constraint::Min(10)])
         .margin(1)
         .split(area);
 
-    // Top row: 60% Disco + Desglose | 40% Recuperable + Auto
     let top = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
         .split(rows[0]);
 
     draw_disk_breakdown_card(frame, app, p, top[0]);
     draw_kpi_auto_card(frame, app, p, top[1]);
 
-    // Bottom row: 56% Categorías | 44% BarChart
     let bottom = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
@@ -194,11 +185,11 @@ fn draw_disk_breakdown_card(frame: &mut Frame, app: &App, p: &Palette, area: Rec
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // Mount summary text
-            Constraint::Length(2), // LineGauge
-            Constraint::Length(1), // Stacked cache breakdown title
-            Constraint::Length(1), // Stacked bar
-            Constraint::Length(1), // Legend
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
         ])
         .margin(1)
         .split(inner);
@@ -221,7 +212,10 @@ fn draw_disk_breakdown_card(frame: &mut Frame, app: &App, p: &Palette, area: Rec
             format!("{} usado", human_size(m.used)),
             Style::default().fg(gauge_col).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!(" / {}  ·  ", human_size(m.total)), Style::default().fg(p.subtext)),
+        Span::styled(
+            format!(" / {}  ·  ", human_size(m.total)),
+            Style::default().fg(p.subtext),
+        ),
         Span::styled(
             format!("{} libre", human_size(m.free)),
             Style::default().fg(p.teal).add_modifier(Modifier::BOLD),
@@ -232,7 +226,8 @@ fn draw_disk_breakdown_card(frame: &mut Frame, app: &App, p: &Palette, area: Rec
     let gauge = LineGauge::default()
         .filled_style(Style::default().fg(gauge_col).add_modifier(Modifier::BOLD))
         .unfilled_style(Style::default().fg(p.surface_hi))
-        .filled_symbol(symbols::line::THICK.horizontal).unfilled_symbol(symbols::line::THICK.horizontal)
+        .filled_symbol(symbols::line::THICK.horizontal)
+        .unfilled_symbol(symbols::line::THICK.horizontal)
         .ratio((pct / 100.0).clamp(0.0, 1.0))
         .label(Span::styled(
             format!("{pct:4.1}%"),
@@ -240,7 +235,6 @@ fn draw_disk_breakdown_card(frame: &mut Frame, app: &App, p: &Palette, area: Rec
         ));
     frame.render_widget(gauge, chunks[1]);
 
-    // Barra apilada de distribución de cachés
     let total_caches = r.pacman_total + r.paru_total + r.other_user_cache_total() + r.journal_size;
     let cache_pct_of_disk = if m.total > 0 {
         (total_caches as f64 / m.total as f64) * 100.0
@@ -286,13 +280,25 @@ fn draw_disk_breakdown_card(frame: &mut Frame, app: &App, p: &Palette, area: Rec
 
     let legend = Line::from(vec![
         Span::styled("■ ", Style::default().fg(p.accent)),
-        Span::styled(format!("Pacman {}  ", human_size(r.pacman_total)), Style::default().fg(p.subtext)),
+        Span::styled(
+            format!("Pacman {}  ", human_size(r.pacman_total)),
+            Style::default().fg(p.subtext),
+        ),
         Span::styled("■ ", Style::default().fg(p.peach)),
-        Span::styled(format!("Paru {}  ", human_size(r.paru_total)), Style::default().fg(p.subtext)),
+        Span::styled(
+            format!("Paru {}  ", human_size(r.paru_total)),
+            Style::default().fg(p.subtext),
+        ),
         Span::styled("■ ", Style::default().fg(p.mauve)),
-        Span::styled(format!("~/.cache {}  ", human_size(r.other_user_cache_total())), Style::default().fg(p.subtext)),
+        Span::styled(
+            format!("~/.cache {}  ", human_size(r.other_user_cache_total())),
+            Style::default().fg(p.subtext),
+        ),
         Span::styled("■ ", Style::default().fg(p.teal)),
-        Span::styled(format!("Journal {}", human_size(r.journal_size)), Style::default().fg(p.subtext)),
+        Span::styled(
+            format!("Journal {}", human_size(r.journal_size)),
+            Style::default().fg(p.subtext),
+        ),
     ]);
     frame.render_widget(Paragraph::new(legend), chunks[4]);
 }
@@ -300,7 +306,11 @@ fn draw_disk_breakdown_card(frame: &mut Frame, app: &App, p: &Palette, area: Rec
 fn draw_kpi_auto_card(frame: &mut Frame, app: &App, p: &Palette, area: Rect) {
     let r = &app.report;
     let a = &r.auto;
-    let block = p.panel(format!("Recuperable & Automatización ({}/4)", a.active_count()), false);
+    let keep = app.config.paccache_keep;
+    let block = p.panel(
+        format!("Recuperable & Automatización ({}/5)", a.active_count()),
+        false,
+    );
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -308,12 +318,12 @@ fn draw_kpi_auto_card(frame: &mut Frame, app: &App, p: &Palette, area: Rect) {
         if on {
             vec![
                 Span::styled("● ", Style::default().fg(p.green)),
-                Span::styled(format!("{name:<14} "), Style::default().fg(p.text)),
+                Span::styled(format!("{name:<13} "), Style::default().fg(p.text)),
             ]
         } else {
             vec![
                 Span::styled("○ ", Style::default().fg(p.yellow)),
-                Span::styled(format!("{name:<14} "), Style::default().fg(p.muted)),
+                Span::styled(format!("{name:<13} "), Style::default().fg(p.muted)),
             ]
         }
     };
@@ -323,24 +333,45 @@ fn draw_kpi_auto_card(frame: &mut Frame, app: &App, p: &Palette, area: Rect) {
     auto1.extend(pill("paru.timer", a.paru_user_timer));
 
     let mut auto2 = vec![Span::raw(" ")];
-    auto2.extend(pill("paccache.timer", a.paccache_timer));
+    auto2.extend(pill("paccache.tmr", a.paccache_timer));
     auto2.extend(pill("pacman-hook", a.pacman_hook));
+
+    let mut auto3 = vec![Span::raw(" ")];
+    auto3.extend(pill("journal-cap", a.journal_limit));
+    auto3.push(Span::styled(
+        format!("(k={keep})"),
+        Style::default().fg(p.accent_alt),
+    ));
+
+    let pac_save = if keep <= 1 {
+        r.pacman_k1_save + r.pacman_u_save
+    } else {
+        r.pacman_k2_save + r.pacman_u_save
+    };
 
     let lines = vec![
         Line::from(vec![
-            Span::styled(" Limpieza segura: ", Style::default().fg(p.subtext)),
             Span::styled(
-                format!("~{}", human_size(r.safe_reclaimable_total())),
+                format!(" Limpieza segura (k={keep}): "),
+                Style::default().fg(p.subtext),
+            ),
+            Span::styled(
+                format!("~{}", human_size(r.safe_reclaimable_total(keep))),
                 Style::default().fg(p.yellow).add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![
             Span::styled("  Paru: ", Style::default().fg(p.muted)),
-            Span::styled(human_size(r.paru_cleanable_total()), Style::default().fg(p.peach)),
-            Span::styled("  ·  Pacman k=2: ", Style::default().fg(p.muted)),
             Span::styled(
-                human_size(r.pacman_k2_save + r.pacman_u_save),
-                Style::default().fg(p.accent),
+                human_size(r.paru_cleanable_total()),
+                Style::default().fg(p.peach),
+            ),
+            Span::styled(" · Pacman: ", Style::default().fg(p.muted)),
+            Span::styled(human_size(pac_save), Style::default().fg(p.accent)),
+            Span::styled(" · Dev: ", Style::default().fg(p.muted)),
+            Span::styled(
+                human_size(r.dev_caches_total()),
+                Style::default().fg(p.teal),
             ),
         ]),
         Line::from(vec![
@@ -352,20 +383,25 @@ fn draw_kpi_auto_card(frame: &mut Frame, app: &App, p: &Palette, area: Rect) {
                     .bg(p.green)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" para limpiar ahora", Style::default().fg(p.green)),
+            Span::styled(" para limpieza rápida", Style::default().fg(p.green)),
         ]),
-        Line::from(""),
         Line::from(auto1),
         Line::from(auto2),
+        Line::from(auto3),
     ];
 
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_resumen_categories(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
-    app.main_list_rect = area;
-    let r = &app.report;
+    let block = p.panel("Categorías (Enter o clic para abrir)", true);
+    app.list_hitbox = ListHitbox {
+        inner: block.inner(area),
+        header_rows: 0,
+        item_height: 2,
+    };
 
+    let r = &app.report;
     let top_cache = r
         .user_cache_dirs
         .first()
@@ -400,12 +436,13 @@ fn draw_resumen_categories(frame: &mut Frame, app: &mut App, p: &Palette, area: 
         (
             "◆",
             p.teal,
-            "Huérfanos & Journal",
-            human_size(r.orphans_total_size() + r.journal_size),
+            "Sistema, Journal & Dev",
+            human_size(r.orphans_total_size() + r.journal_size + r.dev_caches_total()),
             format!(
-                "{} huérfanos · Journal {}",
+                "{} huérf. · Journal {} · Dev/Cargo/npm {}",
                 r.orphans.len(),
-                human_size(r.journal_size)
+                human_size(r.journal_size),
+                human_size(r.dev_caches_total())
             ),
         ),
         (
@@ -419,8 +456,8 @@ fn draw_resumen_categories(frame: &mut Frame, app: &mut App, p: &Palette, area: 
             "⚙",
             p.green,
             "Automatización",
-            format!("{}/4 ON", r.auto.active_count()),
-            "Configurar paru.conf, timers systemd y hooks de pacman".to_string(),
+            format!("{}/5 ON", r.auto.active_count()),
+            "paru.conf, timers, hook pacman, límite journal y preferencias".to_string(),
         ),
     ];
 
@@ -448,7 +485,7 @@ fn draw_resumen_categories(frame: &mut Frame, app: &mut App, p: &Palette, area: 
         .collect();
 
     let list = List::new(items)
-        .block(p.panel("Categorías (Enter o 1–6 para abrir)", true))
+        .block(block)
         .highlight_style(
             Style::default()
                 .bg(p.surface_hi)
@@ -468,31 +505,56 @@ fn draw_cache_barchart(frame: &mut Frame, app: &App, p: &Palette, area: Rect) {
             .value(to_mb(r.pacman_total))
             .text_value(human_size(r.pacman_total))
             .style(Style::default().fg(p.accent))
-            .value_style(Style::default().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD)),
+            .value_style(
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
         Bar::default()
             .label(Line::from("Paru"))
             .value(to_mb(r.paru_total))
             .text_value(human_size(r.paru_total))
             .style(Style::default().fg(p.peach))
-            .value_style(Style::default().fg(p.bg).bg(p.peach).add_modifier(Modifier::BOLD)),
+            .value_style(
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.peach)
+                    .add_modifier(Modifier::BOLD),
+            ),
         Bar::default()
-            .label(Line::from("Otros"))
+            .label(Line::from("Dev"))
+            .value(to_mb(r.dev_caches_total()))
+            .text_value(human_size(r.dev_caches_total()))
+            .style(Style::default().fg(p.teal))
+            .value_style(
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.teal)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        Bar::default()
+            .label(Line::from("~/.cache"))
             .value(to_mb(r.other_user_cache_total()))
             .text_value(human_size(r.other_user_cache_total()))
             .style(Style::default().fg(p.mauve))
-            .value_style(Style::default().fg(p.bg).bg(p.mauve).add_modifier(Modifier::BOLD)),
+            .value_style(
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.mauve)
+                    .add_modifier(Modifier::BOLD),
+            ),
         Bar::default()
             .label(Line::from("Journal"))
             .value(to_mb(r.journal_size))
             .text_value(human_size(r.journal_size))
-            .style(Style::default().fg(p.teal))
-            .value_style(Style::default().fg(p.bg).bg(p.teal).add_modifier(Modifier::BOLD)),
-        Bar::default()
-            .label(Line::from("Huérf."))
-            .value(to_mb(r.orphans_total_size()))
-            .text_value(human_size(r.orphans_total_size()))
-            .style(Style::default().fg(p.red))
-            .value_style(Style::default().fg(p.bg).bg(p.red).add_modifier(Modifier::BOLD)),
+            .style(Style::default().fg(p.green))
+            .value_style(
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.green)
+                    .add_modifier(Modifier::BOLD),
+            ),
     ];
 
     let chart = BarChart::default()
@@ -523,6 +585,20 @@ fn draw_pacman(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         .split(cols[0]);
 
     let r = &app.report;
+    let block = p.panel(
+        format!(
+            "Políticas paccache ({} pkgs · {})",
+            r.pacman_pkgs,
+            human_size(r.pacman_total)
+        ),
+        true,
+    );
+    app.list_hitbox = ListHitbox {
+        inner: block.inner(left[0]),
+        header_rows: 0,
+        item_height: 2,
+    };
+
     let actions = [
         (
             "Conservar últimas 2 versiones + borrar desinstalados",
@@ -562,30 +638,31 @@ fn draw_pacman(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         .iter()
         .map(|(title, desc, badge, col)| {
             ListItem::new(vec![
-                Line::from(vec![
-                    Span::styled(
-                        format!(" {title}"),
-                        Style::default().fg(*col).add_modifier(Modifier::BOLD),
-                    ),
-                ]),
+                Line::from(Span::styled(
+                    format!(" {title}"),
+                    Style::default().fg(*col).add_modifier(Modifier::BOLD),
+                )),
                 Line::from(vec![
                     Span::styled(format!("   {desc}  ·  "), Style::default().fg(p.muted)),
-                    Span::styled(badge.clone(), Style::default().fg(p.text).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        badge.clone(),
+                        Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+                    ),
                 ]),
             ])
         })
         .collect();
 
     let list = List::new(items)
-        .block(p.panel(
-            format!("Políticas paccache ({} pkgs · {})", r.pacman_pkgs, human_size(r.pacman_total)),
-            true,
-        ))
-        .highlight_style(Style::default().bg(p.surface_hi).add_modifier(Modifier::BOLD))
+        .block(block)
+        .highlight_style(
+            Style::default()
+                .bg(p.surface_hi)
+                .add_modifier(Modifier::BOLD),
+        )
         .highlight_symbol("▸");
     frame.render_stateful_widget(list, left[0], &mut app.pacman_state);
 
-    // Comparativa visual de ahorro
     let to_mb = |b: u64| (b / (1024 * 1024)).max(if b > 0 { 1 } else { 0 });
     let bars = vec![
         Bar::default()
@@ -593,19 +670,34 @@ fn draw_pacman(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
             .value(to_mb(r.pacman_k2_save + r.pacman_u_save))
             .text_value(human_size(r.pacman_k2_save + r.pacman_u_save))
             .style(Style::default().fg(p.green))
-            .value_style(Style::default().fg(p.bg).bg(p.green).add_modifier(Modifier::BOLD)),
+            .value_style(
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.green)
+                    .add_modifier(Modifier::BOLD),
+            ),
         Bar::default()
             .label(Line::from("k=1"))
             .value(to_mb(r.pacman_k1_save + r.pacman_u_save))
             .text_value(human_size(r.pacman_k1_save + r.pacman_u_save))
             .style(Style::default().fg(p.yellow))
-            .value_style(Style::default().fg(p.bg).bg(p.yellow).add_modifier(Modifier::BOLD)),
+            .value_style(
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
         Bar::default()
             .label(Line::from("k=0"))
             .value(to_mb(r.pacman_total))
             .text_value(human_size(r.pacman_total))
             .style(Style::default().fg(p.red))
-            .value_style(Style::default().fg(p.bg).bg(p.red).add_modifier(Modifier::BOLD)),
+            .value_style(
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.red)
+                    .add_modifier(Modifier::BOLD),
+            ),
     ];
     let chart = BarChart::default()
         .block(p.panel("Ahorro Estimado por Política", false))
@@ -616,7 +708,6 @@ fn draw_pacman(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         .label_style(Style::default().fg(p.subtext));
     frame.render_widget(chart, left[1]);
 
-    // Panel derecho: Top 20 paquetes más grandes en caché
     let header = Row::new(vec!["Paquete en caché", "Tamaño"])
         .style(Style::default().fg(p.accent).add_modifier(Modifier::BOLD))
         .bottom_margin(1);
@@ -631,7 +722,8 @@ fn draw_pacman(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
             };
             Row::new(vec![
                 Cell::from(pkg.name.clone()).style(Style::default().fg(p.subtext)),
-                Cell::from(human_size(pkg.size)).style(Style::default().fg(col).add_modifier(Modifier::BOLD)),
+                Cell::from(human_size(pkg.size))
+                    .style(Style::default().fg(col).add_modifier(Modifier::BOLD)),
             ])
         })
         .collect();
@@ -642,7 +734,7 @@ fn draw_pacman(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
 }
 
 // ---------------------------------------------------------------------------
-// Tab 3: Paru (AUR) con Master/Detail Inspector + Filtro + Orden
+// Tab 3: Paru (AUR)
 // ---------------------------------------------------------------------------
 
 fn draw_paru(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
@@ -652,7 +744,6 @@ fn draw_paru(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         .margin(1)
         .split(area);
 
-    // Barra de filtro + estadísticas de selección
     let marked_bytes: u64 = app
         .report
         .paru_repos
@@ -706,13 +797,10 @@ fn draw_paru(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         outer[0],
     );
 
-    // Master / Detail
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
         .split(outer[1]);
-
-    app.main_list_rect = cols[0];
 
     let visible = app.visible_paru_repos();
     let max_sz = visible.iter().map(|r| r.size).max().unwrap_or(1).max(1);
@@ -724,9 +812,25 @@ fn draw_paru(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         .and_then(|i| visible.get(i))
         .map(|&r| r.clone());
 
-    let header = Row::new(vec!["", "Paquete AUR", "Estado", "Tamaño", "Artefactos", "Peso"])
-        .style(Style::default().fg(p.accent).add_modifier(Modifier::BOLD))
-        .bottom_margin(1);
+    let table_block = p.panel(
+        format!(
+            "Repositorios ({vis_len}) — Total: {}",
+            human_size(app.report.paru_total)
+        ),
+        !app.filter_active,
+    );
+    let table_inner = table_block.inner(cols[0]);
+
+    let header = Row::new(vec![
+        "",
+        "Paquete AUR",
+        "Estado",
+        "Tamaño",
+        "Artefactos",
+        "Peso",
+    ])
+    .style(Style::default().fg(p.accent).add_modifier(Modifier::BOLD))
+    .bottom_margin(1);
 
     let rows: Vec<Row> = visible
         .iter()
@@ -762,6 +866,12 @@ fn draw_paru(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         })
         .collect();
 
+    app.list_hitbox = ListHitbox {
+        inner: table_inner,
+        header_rows: 2,
+        item_height: 1,
+    };
+
     let table = Table::new(
         rows,
         [
@@ -774,22 +884,19 @@ fn draw_paru(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         ],
     )
     .header(header)
-    .block(p.panel(
-        format!(
-            "Repositorios ({vis_len}) — Total: {}",
-            human_size(app.report.paru_total)
-        ),
-        !app.filter_active,
-    ))
-    .row_highlight_style(Style::default().bg(p.surface_hi).add_modifier(Modifier::BOLD))
+    .block(table_block)
+    .row_highlight_style(
+        Style::default()
+            .bg(p.surface_hi)
+            .add_modifier(Modifier::BOLD),
+    )
     .highlight_symbol("▸");
 
     frame.render_stateful_widget(table, cols[0], &mut app.paru_state);
 
-    // Scrollbar
     if vis_len > 0 {
-        let mut sb_state = ScrollbarState::new(vis_len)
-            .position(app.paru_state.selected().unwrap_or(0));
+        let mut sb_state =
+            ScrollbarState::new(vis_len).position(app.paru_state.selected().unwrap_or(0));
         let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .thumb_style(Style::default().fg(p.accent))
             .track_style(Style::default().fg(p.surface_hi));
@@ -803,7 +910,6 @@ fn draw_paru(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         );
     }
 
-    // Detail inspector derecho
     let detail_block = p.panel("Detalle del Repositorio", false);
     let inner = detail_block.inner(cols[1]);
     frame.render_widget(detail_block, cols[1]);
@@ -851,14 +957,20 @@ fn draw_paru(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
             )),
         ];
         if repo.top_files.is_empty() {
-            lines.push(Line::from(Span::styled("  (sin archivos grandes)", Style::default().fg(p.muted))));
+            lines.push(Line::from(Span::styled(
+                "  (sin archivos grandes)",
+                Style::default().fg(p.muted),
+            )));
         } else {
             for f in &repo.top_files {
                 let icon = if f.is_dir { "▸" } else { "·" };
                 let max_name = inner.width.saturating_sub(14) as usize;
                 let short = truncate_str(&f.name, max_name.max(8));
                 lines.push(Line::from(vec![
-                    Span::styled(format!(" {icon} {short:<w$} ", w = max_name.max(8)), Style::default().fg(p.subtext)),
+                    Span::styled(
+                        format!(" {icon} {short:<w$} ", w = max_name.max(8)),
+                        Style::default().fg(p.subtext),
+                    ),
                     Span::styled(human_size(f.size), Style::default().fg(p.yellow)),
                 ]));
             }
@@ -873,70 +985,34 @@ fn draw_paru(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
 }
 
 // ---------------------------------------------------------------------------
-// Tab 4: Sistema (Huérfanos & Journal)
+// Tab 4: Sistema, Journal & Dev/Flatpak
 // ---------------------------------------------------------------------------
 
 fn draw_sistema(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
         .margin(1)
         .split(area);
 
+    let left = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(7), Constraint::Min(8)])
+        .split(cols[0]);
+
     let r = &app.report;
 
-    // Izquierda: Huérfanos
-    if r.orphans.is_empty() {
-        let block = p.panel("Paquetes Huérfanos (0)", false);
-        let inner = block.inner(cols[0]);
-        frame.render_widget(block, cols[0]);
-        let msg = Paragraph::new(vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "✓ Sistema limpio",
-                Style::default().fg(p.green).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "No se encontraron dependencias huérfanas (pacman -Qtdq).",
-                Style::default().fg(p.subtext),
-            )),
-        ])
-        .alignment(Alignment::Center)
-        .wrap(Wrap { trim: true });
-        frame.render_widget(msg, inner);
-    } else {
-        let header = Row::new(vec!["Paquete huérfano", "Tamaño instalado"])
-            .style(Style::default().fg(p.yellow).add_modifier(Modifier::BOLD))
-            .bottom_margin(1);
-        let rows: Vec<Row> = r
-            .orphans
-            .iter()
-            .map(|o| {
-                Row::new(vec![
-                    Cell::from(o.name.clone()).style(Style::default().fg(p.text)),
-                    Cell::from(human_size(o.size)).style(Style::default().fg(p.peach)),
-                ])
-            })
-            .collect();
-        let table = Table::new(rows, [Constraint::Min(20), Constraint::Length(14)])
-            .header(header)
-            .block(p.panel(
-                format!("Paquetes Huérfanos ({} · {})", r.orphans.len(), human_size(r.orphans_total_size())),
-                false,
-            ));
-        frame.render_stateful_widget(table, cols[0], &mut app.orphan_state);
-    }
-
-    // Derecha: Journal gauge + Acciones
-    let right = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(6), Constraint::Min(10)])
-        .split(cols[1]);
-
-    let j_block = p.panel("Systemd Journal (/var/log/journal)", false);
-    let j_inner = j_block.inner(right[0]);
-    frame.render_widget(j_block, right[0]);
+    // Izquierda arriba: Journal gauge + estado huérfanos
+    let j_block = p.panel(
+        format!(
+            "Journal ({}) & Huérfanos ({})",
+            human_size(r.journal_size),
+            r.orphans.len()
+        ),
+        false,
+    );
+    let j_inner = j_block.inner(left[0]);
+    frame.render_widget(j_block, left[0]);
 
     let j_ratio = (r.journal_size as f64 / (500.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0);
     let j_col = if r.journal_size > 300 * 1024 * 1024 {
@@ -948,17 +1024,26 @@ fn draw_sistema(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
     };
     let j_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(2)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Length(1),
+        ])
         .margin(1)
         .split(j_inner);
+    let cap_info = if r.auto.journal_limit {
+        format!("Tope activo: {}", r.auto.journal_max_use)
+    } else {
+        "Sin tope (default 10%/4G)".to_string()
+    };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("Uso actual: ", Style::default().fg(p.subtext)),
+            Span::styled("Journal: ", Style::default().fg(p.subtext)),
             Span::styled(
                 human_size(r.journal_size),
                 Style::default().fg(j_col).add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  (referencia: 500 MiB)", Style::default().fg(p.muted)),
+            Span::styled(format!("  ·  {cap_info}"), Style::default().fg(p.muted)),
         ])),
         j_chunks[0],
     );
@@ -966,54 +1051,191 @@ fn draw_sistema(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         LineGauge::default()
             .filled_style(Style::default().fg(j_col))
             .unfilled_style(Style::default().fg(p.surface_hi))
-            .filled_symbol(symbols::line::THICK.horizontal).unfilled_symbol(symbols::line::THICK.horizontal)
+            .filled_symbol(symbols::line::THICK.horizontal)
+            .unfilled_symbol(symbols::line::THICK.horizontal)
             .ratio(j_ratio),
         j_chunks[1],
     );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("Huérfanos: ", Style::default().fg(p.subtext)),
+            Span::styled(
+                if r.orphans.is_empty() {
+                    "✓ 0 paquetes".to_string()
+                } else {
+                    format!(
+                        "{} paquetes ({})",
+                        r.orphans.len(),
+                        human_size(r.orphans_total_size())
+                    )
+                },
+                Style::default().fg(if r.orphans.is_empty() {
+                    p.green
+                } else {
+                    p.yellow
+                }),
+            ),
+        ])),
+        j_chunks[2],
+    );
 
-    let actions = [
-        (
-            format!("Eliminar paquetes huérfanos ({})", r.orphans.len()),
-            "sudo pacman -Rns $(pacman -Qtdq)",
-            if r.orphans.is_empty() { p.muted } else { p.red },
-        ),
-        (
-            "Journal: limitar a 100 MiB".to_string(),
-            "sudo journalctl --vacuum-size=100M",
-            p.teal,
-        ),
-        (
-            "Journal: limitar a 50 MiB".to_string(),
-            "sudo journalctl --vacuum-size=50M",
-            p.yellow,
-        ),
-        (
-            "Journal: conservar últimos 7 días".to_string(),
-            "sudo journalctl --vacuum-time=7d",
-            p.accent,
-        ),
-    ];
-    let items: Vec<ListItem> = actions
-        .iter()
-        .map(|(t, cmd, col)| {
-            ListItem::new(vec![
+    // Izquierda abajo: Últimos errores del arranque (journalctl -p err -b)
+    let err_block = p.panel(
+        format!("Errores del arranque actual ({})", r.journal_errors.len()),
+        false,
+    );
+    let err_inner = err_block.inner(left[1]);
+    frame.render_widget(err_block, left[1]);
+    if r.journal_errors.is_empty() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(""),
                 Line::from(Span::styled(
-                    format!(" {t}"),
-                    Style::default().fg(*col).add_modifier(Modifier::BOLD),
+                    "✓ Sin errores registrados en este arranque.",
+                    Style::default().fg(p.green),
                 )),
-                Line::from(Span::styled(format!("   {cmd}"), Style::default().fg(p.muted))),
             ])
-        })
-        .collect();
+            .alignment(Alignment::Center),
+            err_inner,
+        );
+    } else {
+        let lines: Vec<Line> = r
+            .journal_errors
+            .iter()
+            .map(|l| {
+                let short = truncate_str(l, err_inner.width.saturating_sub(2) as usize);
+                Line::from(Span::styled(
+                    format!(" {short}"),
+                    Style::default().fg(p.subtext),
+                ))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), err_inner);
+    }
+
+    // Derecha: Lista unificada de acciones (Huérfanos + Journal + Dev/Flatpak)
+    let act_block = p.panel(
+        format!(
+            "Mantenimiento & Cachés Dev ({}) — Enter",
+            human_size(r.dev_caches_total())
+        ),
+        true,
+    );
+    app.list_hitbox = ListHitbox {
+        inner: act_block.inner(cols[1]),
+        header_rows: 0,
+        item_height: 2,
+    };
+
+    let mut items: Vec<ListItem> = vec![
+        ListItem::new(vec![
+            Line::from(Span::styled(
+                format!(" Eliminar paquetes huérfanos ({})", r.orphans.len()),
+                Style::default()
+                    .fg(if r.orphans.is_empty() { p.muted } else { p.red })
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "   sudo pacman -Rns $(pacman -Qtdq)",
+                Style::default().fg(p.muted),
+            )),
+        ]),
+        ListItem::new(vec![
+            Line::from(Span::styled(
+                " Ver errores completos del arranque (journalctl -p err -b)",
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "   Abre el log de errores del boot actual en pantalla completa",
+                Style::default().fg(p.muted),
+            )),
+        ]),
+        ListItem::new(vec![
+            Line::from(Span::styled(
+                " Journal: limitar a 100 MiB (Equilibrado)",
+                Style::default().fg(p.teal).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "   sudo journalctl --vacuum-size=100M",
+                Style::default().fg(p.muted),
+            )),
+        ]),
+        ListItem::new(vec![
+            Line::from(Span::styled(
+                " Journal: limitar a 50 MiB (Compacto)",
+                Style::default().fg(p.yellow).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "   sudo journalctl --vacuum-size=50M",
+                Style::default().fg(p.muted),
+            )),
+        ]),
+        ListItem::new(vec![
+            Line::from(Span::styled(
+                " Journal: conservar solo últimos 7 días",
+                Style::default()
+                    .fg(p.accent_alt)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "   sudo journalctl --vacuum-time=7d",
+                Style::default().fg(p.muted),
+            )),
+        ]),
+    ];
+
+    for dev in &r.dev_caches {
+        let sz_col = if dev.size >= 500 * 1024 * 1024 {
+            p.peach
+        } else {
+            p.green
+        };
+        items.push(ListItem::new(vec![
+            Line::from(vec![
+                Span::styled(
+                    format!(" Limpiar {:<30} ", dev.label),
+                    Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    human_size(dev.size),
+                    Style::default().fg(sz_col).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(Span::styled(
+                format!("   {}", dev.detail),
+                Style::default().fg(p.muted),
+            )),
+        ]));
+    }
+
+    let total_items = items.len();
     let list = List::new(items)
-        .block(p.panel("Acciones de Mantenimiento (Enter)", true))
-        .highlight_style(Style::default().bg(p.surface_hi).add_modifier(Modifier::BOLD))
+        .block(act_block)
+        .highlight_style(
+            Style::default()
+                .bg(p.surface_hi)
+                .add_modifier(Modifier::BOLD),
+        )
         .highlight_symbol("▸");
-    frame.render_stateful_widget(list, right[1], &mut app.sistema_state);
+    frame.render_stateful_widget(list, cols[1], &mut app.sistema_state);
+
+    let mut sb_state =
+        ScrollbarState::new(total_items).position(app.sistema_state.selected().unwrap_or(0));
+    let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .thumb_style(Style::default().fg(p.teal))
+        .track_style(Style::default().fg(p.surface_hi));
+    frame.render_stateful_widget(
+        sb,
+        cols[1].inner(Margin {
+            vertical: 1,
+            horizontal: 0,
+        }),
+        &mut sb_state,
+    );
 }
 
 // ---------------------------------------------------------------------------
-// Tab 5: ~/.cache con Master/Detail Inspector + Filtro + Orden
+// Tab 5: ~/.cache con etiquetas semánticas + Inspector
 // ---------------------------------------------------------------------------
 
 fn draw_user_cache(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
@@ -1079,10 +1301,8 @@ fn draw_user_cache(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
+        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
         .split(outer[1]);
-
-    app.main_list_rect = cols[0];
 
     let visible = app.visible_cache_dirs();
     let vis_len = visible.len();
@@ -1093,7 +1313,10 @@ fn draw_user_cache(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         .and_then(|i| visible.get(i))
         .map(|&d| d.clone());
 
-    let header = Row::new(vec!["", "Directorio", "Tamaño", "Proporción", "Nota"])
+    let table_block = p.panel(format!("Elementos ({vis_len})"), !app.filter_active);
+    let table_inner = table_block.inner(cols[0]);
+
+    let header = Row::new(vec!["", "Directorio", "Tamaño", "Peso", "Etiqueta"])
         .style(Style::default().fg(p.accent).add_modifier(Modifier::BOLD))
         .bottom_margin(1);
 
@@ -1104,8 +1327,8 @@ fn draw_user_cache(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
             let mark = if is_marked { "✓" } else { "○" };
             let mark_col = if is_marked { p.green } else { p.muted };
 
-            let bars = ((entry.size as f64 / max_sz as f64) * 12.0).round() as usize;
-            let bar_str = format!("{}{}", "█".repeat(bars), "░".repeat(12 - bars));
+            let bars = ((entry.size as f64 / max_sz as f64) * 10.0).round() as usize;
+            let bar_str = format!("{}{}", "█".repeat(bars), "░".repeat(10 - bars));
 
             let sz_col = if entry.size >= 1024 * 1024 * 1024 {
                 p.red
@@ -1114,41 +1337,49 @@ fn draw_user_cache(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
             } else {
                 p.subtext
             };
-            let note = if entry.name == "paru" {
-                "pestaña Paru"
-            } else {
-                ""
-            };
+            let (tag, safe) = cache_safety_hint(&entry.name);
+            let tag_col = if safe { p.green } else { p.muted };
 
             Row::new(vec![
                 Cell::from(mark).style(Style::default().fg(mark_col).add_modifier(Modifier::BOLD)),
                 Cell::from(entry.name.clone()).style(Style::default().fg(p.text)),
-                Cell::from(human_size(entry.size)).style(Style::default().fg(sz_col).add_modifier(Modifier::BOLD)),
+                Cell::from(human_size(entry.size))
+                    .style(Style::default().fg(sz_col).add_modifier(Modifier::BOLD)),
                 Cell::from(bar_str).style(Style::default().fg(p.mauve)),
-                Cell::from(note).style(Style::default().fg(p.muted)),
+                Cell::from(tag).style(Style::default().fg(tag_col)),
             ])
         })
         .collect();
+
+    app.list_hitbox = ListHitbox {
+        inner: table_inner,
+        header_rows: 2,
+        item_height: 1,
+    };
 
     let table = Table::new(
         rows,
         [
             Constraint::Length(2),
-            Constraint::Min(22),
+            Constraint::Min(20),
+            Constraint::Length(10),
             Constraint::Length(11),
-            Constraint::Length(13),
-            Constraint::Length(13),
+            Constraint::Length(22),
         ],
     )
     .header(header)
-    .block(p.panel(format!("Elementos ({vis_len})"), !app.filter_active))
-    .row_highlight_style(Style::default().bg(p.surface_hi).add_modifier(Modifier::BOLD))
+    .block(table_block)
+    .row_highlight_style(
+        Style::default()
+            .bg(p.surface_hi)
+            .add_modifier(Modifier::BOLD),
+    )
     .highlight_symbol("▸");
     frame.render_stateful_widget(table, cols[0], &mut app.cache_state);
 
     if vis_len > 0 {
-        let mut sb_state = ScrollbarState::new(vis_len)
-            .position(app.cache_state.selected().unwrap_or(0));
+        let mut sb_state =
+            ScrollbarState::new(vis_len).position(app.cache_state.selected().unwrap_or(0));
         let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .thumb_style(Style::default().fg(p.mauve))
             .track_style(Style::default().fg(p.surface_hi));
@@ -1162,12 +1393,12 @@ fn draw_user_cache(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         );
     }
 
-    // Inspector derecho
     let detail_block = p.panel("Contenido Principal", false);
     let inner = detail_block.inner(cols[1]);
     frame.render_widget(detail_block, cols[1]);
 
     if let Some(dir) = selected_clone {
+        let (tag, safe) = cache_safety_hint(&dir.name);
         let mut lines = vec![
             Line::from(Span::styled(
                 dir.name.clone(),
@@ -1185,12 +1416,21 @@ fn draw_user_cache(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
                     Style::default().fg(p.text).add_modifier(Modifier::BOLD),
                 ),
             ]),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Subdirectorios / archivos:",
-                Style::default().fg(p.teal).add_modifier(Modifier::BOLD),
-            )),
         ];
+        if !tag.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("Tipo:         ", Style::default().fg(p.subtext)),
+                Span::styled(
+                    tag,
+                    Style::default().fg(if safe { p.green } else { p.yellow }),
+                ),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Subdirectorios / archivos:",
+            Style::default().fg(p.teal).add_modifier(Modifier::BOLD),
+        )));
         if dir.top_children.is_empty() {
             lines.push(Line::from(Span::styled(
                 "  (archivo o subcarpetas pequeñas)",
@@ -1202,7 +1442,10 @@ fn draw_user_cache(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
                 let max_name = inner.width.saturating_sub(14) as usize;
                 let short = truncate_str(&ch.name, max_name.max(8));
                 lines.push(Line::from(vec![
-                    Span::styled(format!(" {icon} {short:<w$} ", w = max_name.max(8)), Style::default().fg(p.subtext)),
+                    Span::styled(
+                        format!(" {icon} {short:<w$} ", w = max_name.max(8)),
+                        Style::default().fg(p.subtext),
+                    ),
                     Span::styled(human_size(ch.size), Style::default().fg(p.yellow)),
                 ]));
             }
@@ -1217,17 +1460,18 @@ fn draw_user_cache(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
 }
 
 // ---------------------------------------------------------------------------
-// Tab 6: Automatización
+// Tab 6: Automatización (5 toggles + preferencia paccache_keep)
 // ---------------------------------------------------------------------------
 
 fn draw_auto(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+        .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
         .margin(1)
         .split(area);
 
     let a = &app.report.auto;
+    let keep = app.config.paccache_keep;
     let paccache_badge = if a.paccache_timer {
         format!(
             "ON ({})",
@@ -1240,6 +1484,24 @@ fn draw_auto(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
     } else {
         "OFF".to_string()
     };
+    let journal_badge = if a.journal_limit {
+        format!("ON ({})", a.journal_max_use)
+    } else {
+        "OFF".to_string()
+    };
+
+    let block = p.panel(
+        format!(
+            "Automatización ({}/5 activas — Enter para alternar)",
+            a.active_count()
+        ),
+        true,
+    );
+    app.list_hitbox = ListHitbox {
+        inner: block.inner(cols[0]),
+        header_rows: 0,
+        item_height: 2,
+    };
 
     let rows = [
         (
@@ -1247,45 +1509,66 @@ fn draw_auto(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
             if a.paru_clean_after { "ON" } else { "OFF" }.to_string(),
             a.paru_clean_after,
             "sin sudo",
-            "Elimina .deb, tarballs y .pkg.tar.zst al terminar cada build AUR.",
+            "Elimina .deb, tarballs y .pkg.tar.zst al terminar cada build AUR.".to_string(),
         ),
         (
             "Timer semanal de Paru",
             if a.paru_user_timer { "ON" } else { "OFF" }.to_string(),
             a.paru_user_timer,
             "sin sudo",
-            "Ejecuta 'pacspace --auto-paru' cada semana vía systemd --user.",
+            "Ejecuta 'pacspace --auto-paru' cada semana vía systemd --user.".to_string(),
         ),
         (
             "Timer semanal de Pacman (paccache.timer)",
             paccache_badge,
             a.paccache_timer,
             "sudo",
-            "Limpia /var/cache/pacman/pkg semanalmente con PACCACHE_ARGS=\"-k 2\".",
+            format!("Limpia /var/cache/pacman/pkg semanalmente con -k {keep}."),
         ),
         (
             "Hook post-transacción de Pacman",
             if a.pacman_hook { "ON" } else { "OFF" }.to_string(),
             a.pacman_hook,
             "sudo",
-            "Ejecuta paccache -rk2 y -ruk0 tras cada upgrade/install/remove.",
+            format!("Ejecuta paccache -rk{keep} y -ruk0 tras cada upgrade/install/remove."),
+        ),
+        (
+            "Límite permanente de Journal (100M)",
+            journal_badge,
+            a.journal_limit,
+            "sudo",
+            "Crea /etc/systemd/journald.conf.d/00-pacspace-size.conf (SystemMaxUse=100M)."
+                .to_string(),
+        ),
+        (
+            "Preferencia paccache_keep (config.toml)",
+            format!("k={keep}"),
+            true,
+            "config",
+            "Alterna entre conservar 1 o 2 versiones en limpieza rápida, timer y hook.".to_string(),
         ),
     ];
 
     let items: Vec<ListItem> = rows
         .iter()
         .map(|(title, state, on, perm, desc)| {
-            let (dot, st_col) = if *on {
+            let (dot, st_col) = if *perm == "config" {
+                ("◆", p.accent)
+            } else if *on {
                 ("●", p.green)
             } else {
                 ("○", p.yellow)
             };
-            let perm_col = if *perm == "sudo" { p.peach } else { p.teal };
+            let perm_col = match *perm {
+                "sudo" => p.peach,
+                "config" => p.accent_alt,
+                _ => p.teal,
+            };
             ListItem::new(vec![
                 Line::from(vec![
                     Span::styled(format!(" {dot} "), Style::default().fg(st_col)),
                     Span::styled(
-                        format!("{:<42} ", title),
+                        format!("{:<40} ", title),
                         Style::default().fg(p.text).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
@@ -1307,34 +1590,58 @@ fn draw_auto(frame: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         .collect();
 
     let list = List::new(items)
-        .block(p.panel(
-            format!("Automatización ({}/4 activas — Enter para alternar)", a.active_count()),
-            true,
-        ))
-        .highlight_style(Style::default().bg(p.surface_hi).add_modifier(Modifier::BOLD))
+        .block(block)
+        .highlight_style(
+            Style::default()
+                .bg(p.surface_hi)
+                .add_modifier(Modifier::BOLD),
+        )
         .highlight_symbol("▸");
     frame.render_stateful_widget(list, cols[0], &mut app.auto_state);
 
-    // Guía lateral
     let guide_block = p.panel("Rutas Gestionadas", false);
     let inner = guide_block.inner(cols[1]);
     frame.render_widget(guide_block, cols[1]);
     let guide = vec![
-        Line::from(Span::styled("Paru usuario:", Style::default().fg(p.teal).add_modifier(Modifier::BOLD))),
-        Line::from(Span::styled("  ~/.config/paru/paru.conf", Style::default().fg(p.subtext))),
-        Line::from(""),
-        Line::from(Span::styled("Systemd usuario:", Style::default().fg(p.teal).add_modifier(Modifier::BOLD))),
-        Line::from(Span::styled("  ~/.config/systemd/user/", Style::default().fg(p.subtext))),
-        Line::from(Span::styled("    pacspace-paru-clean.timer", Style::default().fg(p.muted))),
-        Line::from(""),
-        Line::from(Span::styled("Pacman sistema (sudo):", Style::default().fg(p.peach).add_modifier(Modifier::BOLD))),
-        Line::from(Span::styled("  /etc/conf.d/pacman-contrib", Style::default().fg(p.subtext))),
-        Line::from(Span::styled("  /etc/pacman.d/hooks/", Style::default().fg(p.subtext))),
-        Line::from(Span::styled("    paccache-clean.hook", Style::default().fg(p.muted))),
+        Line::from(Span::styled(
+            "Preferencias pacspace:",
+            Style::default()
+                .fg(p.accent_alt)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "  ~/.config/pacspace/config.toml",
+            Style::default().fg(p.subtext),
+        )),
         Line::from(""),
         Line::from(Span::styled(
-            "Consejo: Con CleanAfter + paccache.timer (o hook) tu caché nunca volverá a crecer sin control.",
-            Style::default().fg(p.yellow),
+            "Paru & systemd usuario:",
+            Style::default().fg(p.teal).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "  ~/.config/paru/paru.conf",
+            Style::default().fg(p.subtext),
+        )),
+        Line::from(Span::styled(
+            "  ~/.config/systemd/user/pacspace-paru-clean.timer",
+            Style::default().fg(p.muted),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Sistema (sudo):",
+            Style::default().fg(p.peach).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "  /etc/conf.d/pacman-contrib",
+            Style::default().fg(p.subtext),
+        )),
+        Line::from(Span::styled(
+            "  /etc/pacman.d/hooks/paccache-clean.hook",
+            Style::default().fg(p.muted),
+        )),
+        Line::from(Span::styled(
+            "  /etc/systemd/journald.conf.d/00-pacspace-size.conf",
+            Style::default().fg(p.muted),
         )),
     ];
     frame.render_widget(Paragraph::new(guide).wrap(Wrap { trim: true }), inner);
@@ -1350,8 +1657,13 @@ fn draw_footer(frame: &mut Frame, app: &App, p: &Palette, area: Rect) {
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(area);
 
-    // Línea 1: Toast o estado
-    if let Some(toast) = &app.toast {
+    if let Some(busy) = &app.busy_label {
+        let line = Line::from(Span::styled(
+            format!(" {} {busy}...", app.spinner()),
+            Style::default().fg(p.peach).add_modifier(Modifier::BOLD),
+        ));
+        frame.render_widget(Paragraph::new(line), rows[0]);
+    } else if let Some(toast) = &app.toast {
         let (icon, col) = match toast.kind {
             ToastKind::Success => ("✓", p.green),
             ToastKind::Warning => ("!", p.yellow),
@@ -1361,9 +1673,15 @@ fn draw_footer(frame: &mut Frame, app: &App, p: &Palette, area: Rect) {
         let line = Line::from(vec![
             Span::styled(
                 format!(" {icon} "),
-                Style::default().fg(p.bg).bg(col).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(p.bg)
+                    .bg(col)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!(" {}", toast.msg), Style::default().fg(col).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(" {}", toast.msg),
+                Style::default().fg(col).add_modifier(Modifier::BOLD),
+            ),
         ]);
         frame.render_widget(Paragraph::new(line), rows[0]);
     } else if app.scanning {
@@ -1374,7 +1692,6 @@ fn draw_footer(frame: &mut Frame, app: &App, p: &Palette, area: Rect) {
         frame.render_widget(Paragraph::new(line), rows[0]);
     }
 
-    // Línea 2: Keycaps contextuales
     let mut keys: Vec<Span> = vec![Span::raw(" ")];
     if app.filter_active {
         keys.extend(p.keycap("Enter", "Aplicar"));
@@ -1406,7 +1723,7 @@ fn draw_footer(frame: &mut Frame, app: &App, p: &Palette, area: Rect) {
                 keys.extend(p.keycap("s", "Orden"));
             }
             Tab::Auto => {
-                keys.extend(p.keycap("Enter", "Activar/Desactivar"));
+                keys.extend(p.keycap("Enter", "Alternar"));
             }
         }
         keys.extend(p.keycap("t", "Tema"));
@@ -1422,7 +1739,7 @@ fn draw_footer(frame: &mut Frame, app: &App, p: &Palette, area: Rect) {
 }
 
 fn draw_confirm_modal(frame: &mut Frame, modal: &ConfirmModal, p: &Palette, area: Rect) {
-    let w = area.width.min(72).max(44);
+    let w = area.width.clamp(44, 72);
     let h = (modal.lines.len() as u16 + 7).min(area.height.saturating_sub(2));
     let popup = Rect {
         x: area.x + area.width.saturating_sub(w) / 2,
@@ -1464,25 +1781,23 @@ fn draw_confirm_modal(frame: &mut Frame, modal: &ConfirmModal, p: &Palette, area
         Span::styled(" Cancelar", Style::default().fg(p.text)),
     ]));
 
-    let widget = Paragraph::new(content)
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Double)
-                .border_style(Style::default().fg(border_col).add_modifier(Modifier::BOLD))
-                .style(Style::default().bg(p.surface).fg(p.text))
-                .title(Span::styled(
-                    format!(" {icon} {} ", modal.title),
-                    Style::default().fg(border_col).add_modifier(Modifier::BOLD),
-                )),
-        );
+    let widget = Paragraph::new(content).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Double)
+            .border_style(Style::default().fg(border_col).add_modifier(Modifier::BOLD))
+            .style(Style::default().bg(p.surface).fg(p.text))
+            .title(Span::styled(
+                format!(" {icon} {} ", modal.title),
+                Style::default().fg(border_col).add_modifier(Modifier::BOLD),
+            )),
+    );
     frame.render_widget(widget, popup);
 }
 
 fn draw_help_modal(frame: &mut Frame, p: &Palette, area: Rect) {
-    let w = area.width.min(68).max(46);
-    let h = area.height.min(20).max(14);
+    let w = area.width.clamp(46, 70);
+    let h = area.height.clamp(15, 21);
     let popup = Rect {
         x: area.x + area.width.saturating_sub(w) / 2,
         y: area.y + area.height.saturating_sub(h) / 2,
@@ -1504,21 +1819,36 @@ fn draw_help_modal(frame: &mut Frame, p: &Palette, area: Rect) {
 
     let lines = vec![
         Line::from(""),
-        row("1–6 / Tab", "Cambiar de pestaña (también con clic de ratón)"),
-        row("↑/↓  j/k", "Navegar elementos (también rueda del ratón)"),
+        row(
+            "1–6 / Tab",
+            "Cambiar de pestaña (también clic en barra superior)",
+        ),
+        row(
+            "↑/↓  j/k",
+            "Navegar elementos (también clic en filas y rueda)",
+        ),
         row("Enter", "Abrir sección / ejecutar acción / alternar auto"),
         row("c", "Limpieza rápida segura desde Resumen"),
-        row("a", "En Paru: limpiar artefactos + desinstalados"),
-        row("Space / d", "Marcar elementos y eliminar los marcados"),
+        row(
+            "a",
+            "En Paru: limpiar artefactos + desinstalados (asíncrono)",
+        ),
+        row(
+            "Space / d",
+            "Marcar elementos y eliminar marcados (asíncrono)",
+        ),
         row("x", "En Paru: vaciar toda ~/.cache/paru/clone"),
-        row("/  ·  s", "Buscar en vivo y cambiar orden (Paru / ~/.cache)"),
+        row(
+            "/  ·  s",
+            "Buscar en vivo y cambiar orden (Paru / ~/.cache)",
+        ),
         row("n", "En ~/.cache: abrir ncdu interactivo"),
-        row("t", "Cambiar tema de color (Mocha / Tokyo / Nord)"),
-        row("r", "Re-escanear cachés en paralelo"),
+        row("t", "Cambiar y guardar tema (Mocha / Tokyo / Nord)"),
+        row("r", "Re-escanear sistema en paralelo"),
         row("?  ·  q", "Mostrar/cerrar ayuda · Salir"),
         Line::from(""),
         Line::from(Span::styled(
-            "  Pulsa Esc, ? o Enter para cerrar",
+            "  Configuración guardada en ~/.config/pacspace/config.toml",
             Style::default().fg(p.muted),
         )),
     ];

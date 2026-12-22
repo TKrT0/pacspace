@@ -5,7 +5,8 @@ use std::thread;
 use ratatui::layout::Rect;
 use ratatui::widgets::{ListState, TableState};
 
-use crate::system::{CacheDirInfo, ParuRepoInfo, SystemReport, scan_system, which};
+use crate::config::AppConfig;
+use crate::system::{CacheDirInfo, DevCacheInfo, ParuRepoInfo, SystemReport, scan_system, which};
 use crate::theme::ThemeKind;
 
 pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -35,7 +36,7 @@ impl Tab {
             Tab::Resumen => "1 Resumen",
             Tab::Pacman => "2 Pacman",
             Tab::Paru => "3 Paru",
-            Tab::Sistema => "4 Sistema",
+            Tab::Sistema => "4 Sistema/Dev",
             Tab::UserCache => "5 ~/.cache",
             Tab::Auto => "6 Auto",
         }
@@ -124,6 +125,7 @@ pub enum ConfirmAction {
     ParuWipeAll,
     RemoveOrphans,
     VacuumJournal { label: String, arg: String },
+    CleanDevCache(DevCacheInfo),
     DeleteUserCacheNamed(Vec<String>),
 }
 
@@ -135,20 +137,27 @@ pub struct ConfirmModal {
     pub action: ConfirmAction,
 }
 
+/// Geometría de la lista/tabla interactiva principal para soportar clic de ratón en filas.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ListHitbox {
+    pub inner: Rect,
+    pub header_rows: u16,
+    pub item_height: u16,
+}
+
 pub struct App {
     pub report: SystemReport,
+    pub config: AppConfig,
     pub tab: Tab,
     pub theme: ThemeKind,
 
     pub resumen_state: ListState,
     pub pacman_state: ListState,
-    pub pacman_pkg_state: TableState,
     pub paru_state: TableState,
     pub paru_marked: HashSet<String>,
     pub paru_sort: ParuSort,
 
     pub sistema_state: ListState,
-    pub orphan_state: TableState,
 
     pub cache_state: TableState,
     pub cache_marked: HashSet<String>,
@@ -165,27 +174,34 @@ pub struct App {
 
     pub scanning: bool,
     pub scan_rx: Option<Receiver<SystemReport>>,
+    pub busy_label: Option<String>,
+    pub op_rx: Option<Receiver<(ToastKind, String)>>,
     pub tick: usize,
 
     pub has_ncdu: bool,
     pub tab_rects: Vec<Rect>,
-    pub main_list_rect: Rect,
+    pub list_hitbox: ListHitbox,
 }
 
 impl App {
-    pub fn new(theme: ThemeKind) -> Self {
+    pub fn new(theme_override: Option<ThemeKind>) -> Self {
+        let mut config = AppConfig::load();
+        if let Some(t) = theme_override {
+            config.theme = t;
+        }
+        let theme = config.theme;
+
         let mut app = Self {
             report: SystemReport::default(),
+            config,
             tab: Tab::Resumen,
             theme,
             resumen_state: ListState::default(),
             pacman_state: ListState::default(),
-            pacman_pkg_state: TableState::default(),
             paru_state: TableState::default(),
             paru_marked: HashSet::new(),
             paru_sort: ParuSort::Size,
             sistema_state: ListState::default(),
-            orphan_state: TableState::default(),
             cache_state: TableState::default(),
             cache_marked: HashSet::new(),
             cache_sort: CacheSort::Size,
@@ -197,10 +213,12 @@ impl App {
             toast: None,
             scanning: false,
             scan_rx: None,
+            busy_label: None,
+            op_rx: None,
             tick: 0,
             has_ncdu: which("ncdu"),
             tab_rects: Vec::new(),
-            main_list_rect: Rect::default(),
+            list_hitbox: ListHitbox::default(),
         };
         app.resumen_state.select(Some(0));
         app.pacman_state.select(Some(0));
@@ -208,6 +226,10 @@ impl App {
         app.auto_state.select(Some(0));
         app.start_async_scan();
         app
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy_label.is_some()
     }
 
     pub fn start_async_scan(&mut self) {
@@ -223,7 +245,32 @@ impl App {
         });
     }
 
-    pub fn poll_scan(&mut self) -> bool {
+    pub fn spawn_async_op<F>(&mut self, label: impl Into<String>, job: F)
+    where
+        F: FnOnce() -> (ToastKind, String) + Send + 'static,
+    {
+        if self.busy_label.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.busy_label = Some(label.into());
+        self.op_rx = Some(rx);
+        thread::spawn(move || {
+            let res = job();
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn poll_background(&mut self) {
+        if let Some(rx) = &self.op_rx
+            && let Ok((kind, msg)) = rx.try_recv()
+        {
+            self.busy_label = None;
+            self.op_rx = None;
+            self.notify(kind, msg);
+            self.start_async_scan();
+        }
+
         if let Some(rx) = &self.scan_rx
             && let Ok(rep) = rx.try_recv()
         {
@@ -239,9 +286,7 @@ impl App {
             if self.toast.is_none() {
                 self.notify(ToastKind::Info, format!("Escaneo listo en {ms} ms"));
             }
-            return true;
         }
-        false
     }
 
     pub fn on_tick(&mut self) {
@@ -263,8 +308,23 @@ impl App {
         self.toast = Some(Toast {
             kind,
             msg: msg.into(),
-            ttl: 60, // ~5s at 80ms tick
+            ttl: 65,
         });
+    }
+
+    pub fn save_config_silent(&mut self) {
+        self.config.theme = self.theme;
+        if let Err(e) = self.config.save() {
+            self.notify(
+                ToastKind::Warning,
+                format!("No se pudo guardar config: {e}"),
+            );
+        }
+    }
+
+    pub fn sistema_action_count(&self) -> usize {
+        // 5 acciones fijas (huérfanos, ver errores journal, 3 vacuums) + dev caches
+        5 + self.report.dev_caches.len()
     }
 
     pub fn visible_paru_repos(&self) -> Vec<&ParuRepoInfo> {
@@ -276,10 +336,12 @@ impl App {
             .filter(|r| q.is_empty() || r.name.to_ascii_lowercase().contains(&q))
             .collect();
         match self.paru_sort {
-            ParuSort::Size => items.sort_by(|a, b| b.size.cmp(&a.size)),
-            ParuSort::Artifacts => items.sort_by(|a, b| b.cleanable_size.cmp(&a.cleanable_size)),
+            ParuSort::Size => items.sort_by_key(|a| std::cmp::Reverse(a.size)),
+            ParuSort::Artifacts => items.sort_by_key(|a| std::cmp::Reverse(a.cleanable_size)),
             ParuSort::Name => items.sort_by(|a, b| a.name.cmp(&b.name)),
-            ParuSort::Status => items.sort_by(|a, b| a.installed.cmp(&b.installed).then(b.size.cmp(&a.size))),
+            ParuSort::Status => {
+                items.sort_by(|a, b| a.installed.cmp(&b.installed).then(b.size.cmp(&a.size)))
+            }
         }
         items
     }
@@ -293,7 +355,7 @@ impl App {
             .filter(|d| q.is_empty() || d.name.to_ascii_lowercase().contains(&q))
             .collect();
         match self.cache_sort {
-            CacheSort::Size => items.sort_by(|a, b| b.size.cmp(&a.size)),
+            CacheSort::Size => items.sort_by_key(|a| std::cmp::Reverse(a.size)),
             CacheSort::Name => items.sort_by(|a, b| a.name.cmp(&b.name)),
         }
         items
@@ -316,21 +378,10 @@ impl App {
             self.cache_state.select(Some(cur.min(cache_len - 1)));
         }
 
-        if self.report.pacman_top_pkgs.is_empty() {
-            self.pacman_pkg_state.select(None);
-        } else {
-            let cur = self.pacman_pkg_state.selected().unwrap_or(0);
-            self.pacman_pkg_state
-                .select(Some(cur.min(self.report.pacman_top_pkgs.len() - 1)));
-        }
-
-        if self.report.orphans.is_empty() {
-            self.orphan_state.select(None);
-        } else {
-            let cur = self.orphan_state.selected().unwrap_or(0);
-            self.orphan_state
-                .select(Some(cur.min(self.report.orphans.len() - 1)));
-        }
+        let sys_len = self.sistema_action_count();
+        let cur_sys = self.sistema_state.selected().unwrap_or(0);
+        self.sistema_state
+            .select(Some(cur_sys.min(sys_len.saturating_sub(1))));
     }
 
     pub fn set_tab(&mut self, tab: Tab) {

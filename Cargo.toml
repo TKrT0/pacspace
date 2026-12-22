@@ -1,8 +1,10 @@
 [package]
 name = "pacspace"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
-description = "TUI ligera en Rust para gestionar caché y espacio de pacman, paru, huérfanos, journal y ~/.cache en Arch Linux"
+description = "TUI moderna en Rust para gestionar caché y espacio de pacman, paru (AUR), huérfanos, journal, dev/flatpak y ~/.cache en Arch Linux"
+license = "MIT"
+repository = "https://github.com/TKrT0/pacspace"
 
 [dependencies]
 anyhow = "1.0"
