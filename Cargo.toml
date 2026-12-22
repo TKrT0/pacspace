@@ -1,0 +1,21 @@
+[package]
+name = "pacspace"
+version = "1.0.0"
+edition = "2024"
+description = "TUI ligera en Rust para gestionar caché y espacio de pacman, paru, huérfanos, journal y ~/.cache en Arch Linux"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.29"
+dirs = "6.0"
+libc = "0.2"
+ratatui = "0.30"
+regex = "1.13"
+walkdir = "2.5"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "z"
